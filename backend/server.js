@@ -10,6 +10,7 @@ const cors = require("cors");
 const { rateLimiter } = require("./middlewares/rateLimiter");
 const helmet = require("helmet");
 const userAgent = require("express-useragent");
+const { redisClient } = require("./config/redis");
 
 const app = express();
 
@@ -23,11 +24,33 @@ const CRON_SECRET = process.env.CRON_SECRET;
 app.use(express.json());
 app.use(helmet());
 
+async function checkMongoDB() {
+  if (mongoose.connection.readyState !== 1) {
+    throw new Error("MongoDB is not connected");
+  }
+
+  // Lightweight database read
+  await mongoose.connection.db
+    .collection("health")
+    .findOne({ _id: "keepalive" }, { maxTimeMS: 5000 });
+}
+
+async function checkRedis() {
+  if (!redisClient.isReady) {
+    throw new Error("Redis is not connected");
+  }
+
+  // Temporary key automatically expires after 60 seconds
+  await redisClient.set("health:keepalive", new Date().toISOString(), {
+    EX: 60,
+  });
+}
+
 app.get("/api/health", async (req, res) => {
-  // Prevent caching of health check responses
+  // Prevent caching
   res.set("Cache-Control", "no-store");
 
-  // Validate authorization header
+  // Validate cron secret
   const authorization = req.headers.authorization;
 
   if (!CRON_SECRET || authorization !== `Bearer ${CRON_SECRET}`) {
@@ -38,32 +61,59 @@ app.get("/api/health", async (req, res) => {
   }
 
   try {
-    // Check MongoDB connection status
-    if (mongoose.connection.readyState !== 1) {
-      throw new Error("MongoDB is not connected");
+    // Run both checks independently and simultaneously
+    const [mongoResult, redisResult] = await Promise.allSettled([
+      checkMongoDB(),
+      checkRedis(),
+    ]);
+
+    const mongoHealthy = mongoResult.status === "fulfilled";
+    const redisHealthy = redisResult.status === "fulfilled";
+
+    const healthy = mongoHealthy && redisHealthy;
+
+    // MongoDB error logging
+    if (!mongoHealthy) {
+      console.error(
+        "[CRON] MongoDB health check failed:",
+        mongoResult.reason.message,
+      );
     }
 
-    // Perform a lightweight MongoDB read operation
-    await mongoose.connection.db
-      .collection("health")
-      .findOne({ _id: "keepalive" }, { maxTimeMS: 5000 });
+    // Redis error logging
+    if (!redisHealthy) {
+      console.error(
+        "[CRON] Redis health check failed:",
+        redisResult.reason.message,
+      );
+    }
 
-    console.log(
-      `[CRON] MongoDB health check successful at ${new Date().toISOString()}`,
-    );
+    // Successful health check
+    if (healthy) {
+      console.log(
+        `[CRON] MongoDB & Redis health check successful at ${new Date().toISOString()}`,
+      );
+    }
 
-    return res.status(200).json({
-      success: true,
-      message: "Health check successful",
-      mongodb: "Connected",
+    return res.status(healthy ? 200 : 503).json({
+      success: healthy,
+      message: healthy
+        ? "All services are healthy"
+        : "One or more services are unavailable",
+
+      services: {
+        mongodb: mongoHealthy ? "Healthy" : "Unhealthy",
+        redis: redisHealthy ? "Healthy" : "Unhealthy",
+      },
+
       timestamp: new Date().toISOString(),
     });
   } catch (error) {
     console.error("[CRON] Health check failed:", error.message);
 
-    return res.status(503).json({
+    return res.status(500).json({
       success: false,
-      message: "Service unavailable",
+      message: "Internal server error",
       timestamp: new Date().toISOString(),
     });
   }
