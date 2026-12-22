@@ -10,7 +10,7 @@ const cors = require("cors");
 const { rateLimiter } = require("./middlewares/rateLimiter");
 const helmet = require("helmet");
 const userAgent = require("express-useragent");
-const { redisClient } = require("./config/redis");
+const { redisClient } = require("./lib/redis.main");
 
 const app = express();
 
